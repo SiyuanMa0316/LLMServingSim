@@ -69,6 +69,12 @@ no cost. The cache holds up to ``gpu_resident_kv_tokens`` tokens including every
 KV-manager blocks); when it is over, the oldest entries (FIFO by insertion) are dropped, for free. A page is all KV heads
 of one request's P tokens. The instance may attend only cached pages ("nofetch"), or copy missing pages from the device
 ("fetch": the trace generator prices the copy and ``commit_plans`` inserts the fetched pages as the newest entries).
+
+Call log (opt-in, observation only): with the HBM page cache on and the environment variable ``PAGED_KV_CALL_LOG`` set
+to a path, ``commit_plans`` writes one CSV row per sub-batch plan of each kept trace: the iteration, how many plans it
+has (2 when it runs split), the plan's decode requests, its full-page tokens, the share ``x`` the instance attends from
+HBM and the cached share ``xc``. The device attends ``(1 - x) * full_tokens``. One allocator per run (a single
+instance); nothing it writes feeds back into the simulation.
 """
 from collections import OrderedDict
 import json
@@ -149,6 +155,10 @@ class PagedKVAllocator:
         self.meta = {}                         # (request id, kv head) -> (its row blocks {(bank, block)}, its devices)
         self.dev_active = [0] * self.devices   # page_spread "global": row blocks holding >= 1 page, per device
         self.cache_on = False                  # HBM write-through page cache (set_hbm_cache)
+        self.call_log = None                   # PAGED_KV_CALL_LOG (module docstring): one row per kept sub-batch plan
+        if os.environ.get("PAGED_KV_CALL_LOG"):
+            self.call_log = open(os.environ["PAGED_KV_CALL_LOG"], "w", buffering=1)
+            self.call_log.write("iteration,calls,n_decode,full_tokens,x,xc\n")
 
     def set_hbm_pool(self, tokens, block):
         """HBM-first page placement with spill (module docstring). Call before the first ``sync``."""
@@ -189,6 +199,8 @@ class PagedKVAllocator:
         tot = dict(short=0, fetch_tokens=0, full_tokens=0, cached_tokens=0, x_tokens=0.0, x_free_tokens=0.0)
         for ids, ks, fetch_tokens, xc, x, x_free in plans.values():
             full = sum((k // self.P) * self.P for k in ks)
+            if self.call_log is not None:
+                self.call_log.write(f"{self.cache_totals['iterations']},{len(plans)},{len(ids)},{full},{x:.6g},{xc:.6g}\n")
             tot["full_tokens"] += full
             tot["cached_tokens"] += xc * full
             tot["x_tokens"] += x * full
