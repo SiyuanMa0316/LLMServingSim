@@ -961,7 +961,9 @@ def _build_trace_ctx(hardware, model, config, tp_size, pp_size, local_ep, ep_tot
             # How the HBM-resident share is attended: "serial" -- on the instance's device, serially with its other work
             # (NEO-style); "overlap" -- on the instance's device but credited the same overlap as the offload device (the
             # optimistic HBM + streaming bound); "exclusive" -- the instance's device attends the whole decode batch while
-            # the iteration's decode KV fits in gpu_resident, the offload device otherwise (adaptive-placement bound).
+            # the iteration's decode KV fits in gpu_resident, the offload device otherwise (adaptive-placement bound);
+            # "stream" -- the instance's device attends everything, and the KV beyond gpu_resident is streamed in from
+            # host memory every iteration (_stream_attention_latency_ns; the offload hardware is not used for pricing).
             gpu_resident_mode=attn_offload.get("gpu_resident_mode", "serial"),
             split_steps=int(attn_offload.get("gpu_resident_split_steps", 20)),     # "balanced" mode's grid
             # Optional: paged KV with each decode request's open page (kv mod P tokens) in the instance's memory,
@@ -974,9 +976,9 @@ def _build_trace_ctx(hardware, model, config, tp_size, pp_size, local_ep, ep_tot
             # (serving/core/paged_kv.py) instead of the bundle's uniform-kv rows. Set by generate_trace.
             allocator=attn_offload.get("_paged_allocator"),
         )
-        if offload["gpu_resident_mode"] not in ("serial", "overlap", "exclusive", "balanced"):
-            raise ValueError(f"decode_attention_offload.gpu_resident_mode must be serial, overlap, exclusive or balanced; "
-                             f"got {offload['gpu_resident_mode']!r}")
+        if offload["gpu_resident_mode"] not in ("serial", "overlap", "exclusive", "balanced", "stream"):
+            raise ValueError(f"decode_attention_offload.gpu_resident_mode must be serial, overlap, exclusive, balanced or "
+                             f"stream; got {offload['gpu_resident_mode']!r}")
         # Serial mode with the page allocator: HBM-first page placement with spill (paged_kv.py), per page instead of
         # the token-fraction split below.
         offload["hbm_spill"] = (offload["allocator"] is not None and offload["gpu_resident"] > 0
@@ -1172,6 +1174,58 @@ def _free_copy_x(xs, t_prefill, t_gpu_decode, span, t_attn, n_device, in_bytes, 
     return min(xs, key=lambda x: (lat(x), x))
 
 
+_STREAM_LOG = {}
+
+
+def _stream_attention_latency_ns(ctx, bctx):
+    """Attention latency under gpu_resident_mode "stream": host-memory KV streamed to the instance's device (the GH200
+    streaming baselines, Pie / DirectKV, over NVLink-C2C).
+
+    The instance's device attends every request, prefill chunks and decodes, as it would with all KV in its own memory:
+    the instance's own attention lookup. The attended KV beyond the HBM pool (gpu_resident_kv_tokens) lives in host
+    memory. Attended KV counts each block once: the smaller of the scheduled requests' KV (decode KV plus the prefilling
+    requests' earlier chunks, a shared prefix block once per request) and the pool's pinned blocks (each block once, but
+    also those of running requests not scheduled this step). A shared block crosses once and is attended from the
+    staging buffer by every request that holds it. Each layer's host-resident KV crosses the link (link_bw: the smaller
+    of the host-memory and link bandwidths) into an HBM staging buffer while the device runs the previous layer
+    (layer-by-layer prefetch). A layer therefore takes max(its device work, its transfer), and the attention row
+    carries max(attention, transfer - the layer's other device work).
+
+    Optimistic for the baseline: the staging buffer takes no KV capacity, its HBM writes do not slow the device, and the
+    first layer's prefetch, the link latency and the write-back of host-resident requests' new K/V (the link's other
+    direction) are free. Which requests are host-resident is not tracked; only the token count is. Capacity (how much
+    KV the scheduler admits) is the instance's npu_mem, as for the other offload modes.
+
+    Observation only: with the environment variable STREAM_KV_LOG set to a path, one CSV row per synthesized trace
+    (iteration, decodes, prefill tokens, the scheduled requests' KV, the pinned KV, the host-resident attended KV, and
+    the per-layer attention, other device work and transfer in ns)."""
+    off = ctx.attn_offload
+    tp = max(int(ctx.tp_size), 1)
+    kv_head = max(ctx.kv_head // tp, 1)
+    kv_bytes_per_token = 2 * kv_head * ctx.head_dim * ctx.kv_fp     # one layer, this rank's heads
+    t_attn = _lookup_attention_with_skew(
+        ctx.perf_db, ctx.tp_size, bctx.prefill_chunk, bctx.kv_prefill,
+        bctx.n_decode, bctx.kv_decode_mean, bctx.kv_decode_max, bctx.kv_decode_min)
+    scheduled = sum(bctx.batch.decode_k_list) + bctx.kv_prefill
+    pinned = bctx.batch.pinned_kv_tokens
+    attended = min(scheduled, pinned) if pinned >= 0 else scheduled
+    host = max(0, attended - off["gpu_resident"])
+    t_xfer = host * kv_bytes_per_token / off["link_bw"]
+    t_other = _host_dense_layer_ns(ctx, bctx)
+    off["attn_ns"] = t_xfer
+    off["parts"] = (t_attn, 0.0, t_xfer, t_other, 0)
+    path = os.environ.get("STREAM_KV_LOG")
+    if path:
+        f = _STREAM_LOG.get(path)
+        if f is None:
+            f = _STREAM_LOG[path] = open(path, "w", buffering=1)
+            f.write("iteration,n_decode,prefill_tokens,scheduled_tokens,pinned_tokens,host_tokens,attn_ns,other_ns,"
+                    "xfer_ns\n")
+        f.write(f"{bctx.batch.batch_id},{bctx.n_decode},{bctx.prefill_chunk},{scheduled},{pinned},{host},"
+                f"{int(t_attn)},{int(t_other)},{int(t_xfer)}\n")
+    return int(max(t_attn, t_xfer - t_other))
+
+
 def _offload_attention_latency_ns(ctx, bctx):
     """Attention latency when decode attention runs on another device (DREAM).
 
@@ -1186,6 +1240,8 @@ def _offload_attention_latency_ns(ctx, bctx):
     the prefill chunk's K/V is not in the decode attention time and is charged in full.
     """
     off = ctx.attn_offload
+    if off["gpu_resident_mode"] == "stream":
+        return _stream_attention_latency_ns(ctx, bctx)
     # Per-rank shard under TP: each rank ships its own heads over its own link to its own device.
     tp = max(int(ctx.tp_size), 1)
     n_head = max(ctx.n_head // tp, 1)
@@ -2090,6 +2146,9 @@ def generate_trace(batch, hardware, tp_size, pp_size, local_ep, ep_total, pd_typ
         cache_alloc = None
     if cache_alloc is not None:
         cache_alloc.plan_sink = plans = {}
+    if enable_sub_batch_interleaving and attn_offload and attn_offload.get("gpu_resident_mode") == "stream":
+        raise ValueError("decode_attention_offload.gpu_resident_mode 'stream' runs without sub-batch interleaving: "
+                         "its transfer already overlaps the whole layer's device work")
     if not enable_sub_batch_interleaving:
         rows, block_starts = _synthesize_trace(*synth_args, batch, max_len, **synth_kwargs)
     else:

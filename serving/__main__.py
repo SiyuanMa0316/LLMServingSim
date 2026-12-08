@@ -216,7 +216,10 @@ def _resolve_attn_offload(instance, instance_id):
     or "balanced" (opt-in what-if: per sub-batch, the share of the KV attended from the
     instance's memory, serially, is chosen to minimize the layer; free placement, unless
     "gpu_resident_cache": "nofetch" / "fetch" makes that memory a write-through cache of
-    recently filled pages, serving/core/paged_kv.py).
+    recently filled pages, serving/core/paged_kv.py), or "stream" (no offload device: the
+    instance's device attends all KV, and the KV beyond gpu_resident_kv_tokens is in host
+    memory and crosses the link every iteration, prefetched layer by layer behind the
+    device's work; the streaming baselines, trace_generator._stream_attention_latency_ns).
     With "kv_allocator": "paged", "serial" is per page instead: HBM-first page placement
     with spill, no migration (serving/core/paged_kv.py).
     Optional "gpu_open_page_tokens": P -- paged KV whose open (last, part-full) page of
@@ -247,6 +250,9 @@ def _resolve_attn_offload(instance, instance_id):
     if instance.get("pd_type") or instance.get("enable_attn_offloading"):
         raise ValueError(f"Instance {instance_id}: decode_attention_offload cannot be combined "
                          f"with pd_type or enable_attn_offloading")
+    if mode == "stream" and (cfg.get("kv_allocator") or cfg.get("gpu_open_page_tokens")):
+        raise ValueError(f"Instance {instance_id}: gpu_resident_mode 'stream' takes neither kv_allocator nor "
+                         f"gpu_open_page_tokens (the instance's device attends all KV)")
     return dict(cfg)
 
 

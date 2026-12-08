@@ -340,7 +340,8 @@ class Scheduler:
         batch = Batch(self.get_batch_id(), self.model, total_len, kv_len, q_list, k_list,
                       num_prefill, num_decode, prefill_q_list, prefill_k_list, decode_k_list,
                       current, self.kv.npu_used_bytes(), 0, recall_bytes,
-                      pd_kv_send_tokens=pd_kv_send_tokens, kv_relayout_lens=kv_relayout_lens)
+                      pd_kv_send_tokens=pd_kv_send_tokens, kv_relayout_lens=kv_relayout_lens,
+                      pinned_kv_tokens=self.kv.npu_pool.used_blocks * self.kv.block_size)
         batch.fired.append(sys)
         batch.requests.extend(req for req, _, _ in scheduled)
         batch.scheduled_tokens = scheduled_tokens

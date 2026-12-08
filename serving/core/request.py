@@ -124,7 +124,7 @@ class Request:
 
 # class that manages batch of astra-sim
 class Batch:
-    def __init__(self, batch_id, model, total_len, kv_len, q_list, k_list, num_prefill, num_decode, prefill_q_list, prefill_k_list, decode_k_list, batch_time, kv_size, evict=0, load=0, pd_kv_send_tokens=0, kv_relayout_lens=None):
+    def __init__(self, batch_id, model, total_len, kv_len, q_list, k_list, num_prefill, num_decode, prefill_q_list, prefill_k_list, decode_k_list, batch_time, kv_size, evict=0, load=0, pd_kv_send_tokens=0, kv_relayout_lens=None, pinned_kv_tokens=-1):
         self.batch_id = batch_id
         self.model = model
         self.total_len = total_len
@@ -147,6 +147,9 @@ class Batch:
         # device's fixed layout (trace_generator charges it when the bundle
         # carries a kv_layout table).
         self.kv_relayout_lens = list(kv_relayout_lens or [])
+        # Tokens in the NPU pool's pinned blocks when this batch was scheduled: the running requests' KV with shared
+        # prefix blocks counted once (-1: not recorded). Read by decode_attention_offload's "stream" mode.
+        self.pinned_kv_tokens = pinned_kv_tokens
         # for attn prediction
         self.q_list = q_list
         self.k_list = k_list
